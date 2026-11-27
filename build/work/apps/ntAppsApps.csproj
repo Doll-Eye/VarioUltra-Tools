@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>ntAppsApps</AssemblyName>
+    <RootNamespace>ntAppsApps</RootNamespace>
+    <TargetFramework>net35</TargetFramework>
+    <LangVersion>3</LangVersion>
+    <OutputType>Library</OutputType>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <DebugType>none</DebugType>
+    <Optimize>true</Optimize>
+    <Deterministic>true</Deterministic>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Apps.cs" />
+    <Compile Include="../reader2/AddOnLoader.cs" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net35" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="System" /><Reference Include="System.Drawing" /><Reference Include="System.Windows.Forms" />
+    <Reference Include="nt"><HintPath>../ref/nt.dll</HintPath></Reference>
+    <Reference Include="VarioLib"><HintPath>../ref/VarioLib.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

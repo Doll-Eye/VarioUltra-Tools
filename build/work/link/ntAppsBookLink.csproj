@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>ntAppsBookLink</AssemblyName>
+    <RootNamespace>ntAppsBookLink</RootNamespace>
+    <TargetFramework>net35</TargetFramework>
+    <LangVersion>3</LangVersion>
+    <OutputType>Library</OutputType>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <DebugType>none</DebugType>
+    <Optimize>true</Optimize>
+    <Deterministic>true</Deterministic>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup><Compile Include="BookLink.cs" /><Compile Include="BtLink.cs" /><Compile Include="DavServer.cs" /><Compile Include="PanConnect.cs" /></ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net35" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="System" /><Reference Include="System.Drawing" /><Reference Include="System.Windows.Forms" />
+    <Reference Include="nt"><HintPath>../ref/nt.dll</HintPath></Reference>
+    <Reference Include="VarioLib"><HintPath>../ref/VarioLib.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

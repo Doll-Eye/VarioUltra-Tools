@@ -1,0 +1,948 @@
+#!/Users/oliverkennett/.local/share/vario/venv/bin/python -I
+"""vario-drive: shows the BAUM VarioUltra in Finder as a drive called "VarioUltra" while it is
+plugged in over USB. A small WebDAV server on 127.0.0.1:48621 is backed by the display (vario-mtp
+for listing, reading and deleting; `vario put` (gphoto2) for copying a file on) and mounted with
+mount_webdav. See docs/USB-DRIVE.md.
+
+Test settings (environment): VARIO_DRIVE_FAKE=<folder> uses a plain folder instead of the display
+(always "plugged in", no lock.d); VARIO_DRIVE_PORT, VARIO_DRIVE_MOUNT (mount point),
+VARIO_DRIVE_STATE (state folder), VARIO_DRIVE_NOMOUNT=1 (serve only, no mount), VARIO_DRIVE_QUIET=1
+(no notification).
+"""
+import email.utils, hashlib, http.server, importlib.machinery, importlib.util, os, re, shutil
+import json, signal, socketserver, struct, subprocess, sys, tempfile, threading, time, urllib.parse
+from xml.sax.saxutils import escape
+
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("VARIO_DRIVE_STATE") or os.path.join(HOME, ".local/state/vario")
+PORT = int(os.environ.get("VARIO_DRIVE_PORT", "48621"))
+MOUNTPOINT = os.environ.get("VARIO_DRIVE_MOUNT") or os.path.join(STATE, "mnt/VarioUltra")
+FAKE = os.environ.get("VARIO_DRIVE_FAKE")
+NOMOUNT = os.environ.get("VARIO_DRIVE_NOMOUNT") == "1"
+QUIET = os.environ.get("VARIO_DRIVE_QUIET") == "1"
+LOGFILE = os.path.join(STATE, "drive.log")
+CACHE = os.path.join(STATE, "drive-cache")
+TMP = os.path.join(STATE, "drive-tmp")
+LOCKDIR = os.path.join(STATE, "lock.d")
+CACHE_CAP = 200 * 1024 * 1024
+STALE = 30.0
+LOCK_WAIT = 20.0
+VARIO_MTP = os.path.join(HOME, ".local/bin/vario-mtp")
+VARIO = os.path.join(HOME, ".local/bin/vario")
+
+# ---- What Finder's listing shows (change here). Only the LISTING is filtered: a hidden file is still
+# reachable by its exact name (GET, PUT, DELETE, with the protections below unchanged).
+BOOK_EXTENSIONS = (".txt", ".brf", ".doc", ".docx", ".rtf", ".pdf")
+SYSTEM_NAMES = {"positions.txt", "reader_log.txt", "apps_log.txt", "booklink.txt", "booklink_log.txt"}
+SYSTEM_SUFFIXES = ("_log.txt", ".toc", ".dll", ".zip")
+QUOTA_MAX_AGE = 60.0          # seconds a cached free-space figure is used before it is refreshed
+
+
+def is_book(name, isdir=False):
+    n = name.casefold()
+    if isdir or n in SYSTEM_NAMES or n.endswith(SYSTEM_SUFFIXES):
+        return False
+    return n.endswith(BOOK_EXTENSIONS)
+
+
+PROTECTED_EXACT = {"vario_update_2026_11_26.zip", "booklink.txt", "positions.txt",
+                   "reader_log.txt", "booklink_log.txt", "reader"}
+
+
+def protected(name):
+    n = name.casefold()
+    return n in PROTECTED_EXACT or n.startswith("vario_update_")
+
+
+def log(msg):
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(LOGFILE, "a") as f:
+            f.write("%s %s\n" % (time.strftime("%F %T"), msg))
+    except OSError:
+        pass
+
+
+class DevError(Exception):
+    def __init__(self, msg, code=502):
+        super().__init__(msg)
+        self.code = code
+
+
+class Entry:
+    def __init__(self, name, size, mtime, isdir):
+        self.name, self.size, self.mtime, self.isdir = name, size, mtime, isdir
+
+
+# ---------------------------------------------------------------- the one-at-a-time lock
+_proc_lock = threading.Lock()
+
+
+class DeviceLock:
+    """In-process lock plus vario-sync's directory lock (mkdir is atomic)."""
+    def __init__(self, use_dir):
+        self.use_dir = use_dir
+
+    def __enter__(self):
+        deadline = time.time() + LOCK_WAIT
+        if not _proc_lock.acquire(timeout=LOCK_WAIT):
+            raise DevError("busy (inside daemon)", 503)
+        if not self.use_dir:
+            return self
+        while True:
+            try:
+                os.makedirs(os.path.dirname(LOCKDIR), exist_ok=True)
+                os.mkdir(LOCKDIR)
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - os.stat(LOCKDIR).st_mtime > 600:    # stale, as vario-sync treats it
+                        os.rmdir(LOCKDIR)
+                        continue
+                except OSError:
+                    pass
+                if time.time() > deadline:
+                    _proc_lock.release()
+                    raise DevError("busy (vario-sync holds the lock)", 503)
+                time.sleep(0.2)
+            except OSError as e:
+                _proc_lock.release()
+                raise DevError("lock failed: %s" % e, 503)
+
+    def __exit__(self, *a):
+        if self.use_dir:
+            try:
+                os.rmdir(LOCKDIR)
+            except OSError:
+                pass
+        _proc_lock.release()
+
+
+# ---------------------------------------------------------------- backends
+class FakeBackend:
+    def __init__(self, root):
+        self.root = root
+
+    def present(self):
+        return True
+
+    def list(self):
+        with DeviceLock(False):
+            out = []
+            for e in os.scandir(self.root):
+                st = e.stat()
+                out.append(Entry(e.name, 0 if e.is_dir() else st.st_size, st.st_mtime, e.is_dir()))
+            return out
+
+    def space(self):
+        cap = 1 << 30
+        with DeviceLock(False):
+            used = sum(e.size for e in self.list_nolock())
+        return cap, cap - used
+
+    def list_nolock(self):
+        return [Entry(e.name, e.stat().st_size, 0, False) for e in os.scandir(self.root) if e.is_file()]
+
+    def fetch(self, name, dest):
+        with DeviceLock(False):
+            shutil.copyfile(os.path.join(self.root, name), dest)
+
+    def push(self, name, path):
+        with DeviceLock(False):
+            target = os.path.join(self.root, name)
+            if os.path.exists(target):
+                raise DevError("exists", 403)
+            shutil.copyfile(path, target)
+        return self.list()
+
+    def delete(self, name):
+        with DeviceLock(False):
+            os.remove(os.path.join(self.root, name))
+        return self.list()
+
+
+class DeviceBackend:
+    def __init__(self):
+        self.mtp = None
+
+    def _mod(self):
+        if self.mtp is None:
+            ld = importlib.machinery.SourceFileLoader("vario_mtp", VARIO_MTP)
+            spec = importlib.util.spec_from_loader("vario_mtp", ld)
+            m = importlib.util.module_from_spec(spec)
+            ld.exec_module(m)
+            self.mtp = m
+        return self.mtp
+
+    def present(self):
+        try:
+            r = subprocess.run(["/usr/sbin/ioreg", "-r", "-n", "VarioUltra20"], capture_output=True,
+                               text=True, timeout=10)
+            return "VarioUltra20" in r.stdout
+        except Exception:
+            return False
+
+    def _session(self, fn):
+        try:
+            v = self._mod().Vario()
+        except SystemExit as e:
+            raise DevError("display: %s" % e)
+        except Exception as e:
+            raise DevError("display: %s" % e)
+        try:
+            return fn(v)
+        except SystemExit as e:
+            raise DevError("display: %s" % e)
+        except DevError:
+            raise
+        except Exception as e:
+            raise DevError("display: %s: %s" % (type(e).__name__, e))
+        finally:
+            try:
+                v.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _entries(v):
+        out, seen = [], set()
+        for h, name, size, fmt in v.objects():
+            if name in seen or not name:
+                continue
+            seen.add(name)
+            out.append(Entry(name, size, 0, fmt == 0x3001))
+        return out
+
+    def list(self):
+        with DeviceLock(True):
+            return self._session(self._entries)
+
+    def space(self):
+        def go(v):
+            rc, data, _ = v.cmd(0x1005, v.storage)               # GetStorageInfo (read only)
+            if rc != 0x2001 or not data or len(data) < 22:
+                raise DevError("storage info refused (code %x)" % rc)
+            cap, free = struct.unpack("<QQ", data[6:22])
+            return cap, free
+        with DeviceLock(True):
+            return self._session(go)
+
+    def fetch(self, name, dest):
+        def go(v):
+            for h, n, size, fmt in v.objects():
+                if n == name and fmt != 0x3001:
+                    rc, data, _ = v.cmd(0x1009, h)            # GetObject (read only)
+                    if rc != 0x2001:
+                        raise DevError("display would not send it (code %x)" % rc)
+                    tmp = dest + ".part"
+                    with open(tmp, "wb") as f:
+                        f.write(data or b"")
+                    os.replace(tmp, dest)
+                    return
+            raise DevError("no such file on the display", 404)
+        with DeviceLock(True):
+            self._session(go)
+
+    def push(self, name, path):
+        d = tempfile.mkdtemp(dir=TMP)
+        try:
+            link = os.path.join(d, name)
+            try:
+                os.link(path, link)
+            except OSError:
+                shutil.copyfile(path, link)
+            with DeviceLock(True):
+                r = subprocess.run([VARIO, "put", link], capture_output=True, text=True,
+                                   timeout=3 * (150 + os.path.getsize(path) // 10000))
+                out = (r.stdout + r.stderr).strip()
+                log("vario put %s -> rc %d: %s" % (name, r.returncode, out[-300:].replace("\n", " | ")))
+                entries = self._session(self._entries)
+            # `vario put` itself reads the file back and compares it (it runs inside the lock held
+            # here and takes no lock of its own, so there is no deadlock). Not exit 0 = not checked.
+            if r.returncode != 0 or not out.startswith("checked:"):
+                log("PUT %s CHECK FAILED (rc %d): %s" % (name, r.returncode, out[-200:].replace("\n", " | ")))
+                raise DevError("upload failed its read-back check: %s" % out[-200:], 502)
+            log("PUT %s check: %s" % (name, out[-200:].replace("\n", " | ")))
+            got = [e for e in entries if e.name == name]
+            if got and got[0].size == os.path.getsize(path):
+                return entries
+            if re.search(r"space|full|storage", out, re.I):
+                raise DevError("display full? %s" % out[-200:], 507)
+            raise DevError("upload not verified (listing shows %s): %s" %
+                           (got[0].size if got else "no file", out[-200:]), 502)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def delete(self, name):
+        with DeviceLock(True):
+            r = subprocess.run([VARIO_MTP, "del", name], capture_output=True, text=True, timeout=90)
+            out = (r.stdout + r.stderr).strip()
+            log("vario-mtp del %s -> rc %d: %s" % (name, r.returncode, out[-200:]))
+            entries = self._session(self._entries)
+        if any(e.name == name for e in entries):
+            raise DevError("delete not verified: %s" % out[-200:], 502)
+        return entries
+
+
+# ---------------------------------------------------------------- shared state
+class State:
+    def __init__(self, backend):
+        self.backend = backend
+        self.listing = None            # dict name -> Entry
+        self.listed_at = 0.0
+        self.first_seen = self._load_seen()   # "name\0size" -> time first seen, kept across restarts
+        self.quota = None              # (capacity, free, taken_at)
+        self.quota_busy = False
+        self.mem = {}                  # litter: path -> bytes, or None for a folder
+        self.pending = {}              # names Finder made empty, not on the display
+        self.refreshing = False
+        self.lk = threading.Lock()
+        self.cache_lock = threading.Lock()
+        self.fetch_locks = {}
+
+    def _load_seen(self):
+        try:
+            with open(os.path.join(STATE, "drive-seen.json")) as f:
+                return {k: float(v) for k, v in json.load(f).items()}
+        except Exception:
+            return {}
+
+    def _save_seen(self):
+        try:
+            tmp = os.path.join(STATE, "drive-seen.json.part")
+            with open(tmp, "w") as f:
+                json.dump(self.first_seen, f)
+            os.replace(tmp, os.path.join(STATE, "drive-seen.json"))
+        except OSError:
+            pass
+
+    def get_quota(self):
+        """(capacity, free) from a cached figure; refreshed in the background when older than
+        QUOTA_MAX_AGE, so a Finder question never waits for the display. None if never known."""
+        q = self.quota
+        if (q is None or time.time() - q[2] > QUOTA_MAX_AGE) and not self.quota_busy:
+            self.quota_busy = True
+
+            def bg():
+                try:
+                    cap, free = self.backend.space()
+                    self.quota = (cap, free, time.time())
+                except Exception as e:
+                    log("free-space refresh failed: %s" % e)
+                finally:
+                    self.quota_busy = False
+            threading.Thread(target=bg, daemon=True).start()
+        return (q[0], q[1]) if q else None
+
+    def set_listing(self, entries):
+        d = {}
+        now = time.time()
+        added = False
+        for e in entries:
+            if not e.mtime:
+                k = "%s\0%d" % (e.name, e.size)
+                if k not in self.first_seen:
+                    self.first_seen[k] = now
+                    added = True
+                e.mtime = self.first_seen[k]
+            d[e.name] = e
+        if added:
+            self._save_seen()
+        with self.lk:
+            self.listing = d
+            self.listed_at = time.time()
+            for n in list(self.pending):
+                if n in d:
+                    del self.pending[n]
+
+    def volume_date(self):
+        """One steady date for the drive itself (when this daemon first listed the display)."""
+        if "\0volume" not in self.first_seen:
+            self.first_seen["\0volume"] = time.time()
+            self._save_seen()
+        return self.first_seen["\0volume"]
+
+    def get_listing(self):
+        """Quick: answers from memory; refreshes when stale (in the background if we have one)."""
+        with self.lk:
+            have, age = self.listing, time.time() - self.listed_at
+        if have is None:
+            self.set_listing(self.backend.list())
+            return self.listing
+        if age > STALE and not self.refreshing:
+            self.refreshing = True
+
+            def bg():
+                try:
+                    self.set_listing(self.backend.list())
+                except DevError as e:
+                    log("background refresh failed: %s" % e)
+                finally:
+                    self.refreshing = False
+            threading.Thread(target=bg, daemon=True).start()
+        return have
+
+    def clear_cache(self):
+        shutil.rmtree(CACHE, ignore_errors=True)
+        os.makedirs(CACHE, exist_ok=True)
+
+    def cache_path(self, e):
+        key = hashlib.sha1(("%s\0%d\0%d" % (e.name, e.size, int(e.mtime))).encode()).hexdigest()
+        return os.path.join(CACHE, key)
+
+    def ensure_cached(self, e):
+        path = self.cache_path(e)
+        if os.path.exists(path) and os.path.getsize(path) == e.size:
+            os.utime(path)
+            return path
+        with self.cache_lock:
+            fl = self.fetch_locks.setdefault(path, threading.Lock())
+        with fl:
+            if os.path.exists(path) and os.path.getsize(path) == e.size:
+                return path
+            t = time.time()
+            self.backend.fetch(e.name, path)
+            if os.path.getsize(path) != e.size:
+                os.remove(path)
+                raise DevError("fetched size differs from the listing")
+            log("fetched %s (%d bytes) in %.1fs" % (e.name, e.size, time.time() - t))
+            self.trim_cache(path)
+        return path
+
+    def trim_cache(self, keep):
+        try:
+            files = [(os.stat(p).st_mtime, p, os.path.getsize(p)) for p in
+                     (os.path.join(CACHE, n) for n in os.listdir(CACHE)) if not p.endswith(".part")]
+            total = sum(f[2] for f in files)
+            for _, p, s in sorted(files):
+                if total <= CACHE_CAP:
+                    break
+                if p != keep:
+                    os.remove(p)
+                    total -= s
+        except OSError:
+            pass
+
+
+S = None
+
+
+def is_litter(name):
+    return (name.startswith(".") or name.startswith("Icon\r") or
+            name in ("Temporary Items", "Network Trash Folder", "Desktop DB", "Desktop DF"))
+
+
+def httpdate(t):
+    return email.utils.formatdate(t, usegmt=True)
+
+
+def isodate(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "vario-drive"
+    timeout = 300
+
+    def log_message(self, *a):
+        pass
+
+    # ---- helpers
+    def parts(self):
+        p = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        return [x for x in p.split("/") if x not in ("", ".")]
+
+    def reply(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=None, send_body=True):
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        if body or code in (200, 207):
+            self.send_header("Content-Type", ctype)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body and send_body and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def fail(self, code, why):
+        log("%s %s -> %d %s" % (self.command, self.path, code, why))
+        self.reply(code, why.encode("utf-8", "replace"))
+
+    def read_body(self):
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            out = b""
+            while True:
+                n = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                if n == 0:
+                    while self.rfile.readline().strip():
+                        pass
+                    return out
+                out += self.rfile.read(n)
+                self.rfile.readline()
+        return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+    def drain(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1 << 20 or "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            self.close_connection = True
+            return
+        self.rfile.read(n)
+
+    def dispatch(self, fn):
+        t = time.time()
+        try:
+            fn()
+        except DevError as e:
+            self.fail(e.code, str(e))
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as e:
+            log("%s %s crashed: %s: %s" % (self.command, self.path, type(e).__name__, e))
+            try:
+                self.fail(500, "internal error")
+            except Exception:
+                self.close_connection = True
+        dt = time.time() - t
+        if dt > 2:
+            log("slow: %s %s took %.1fs" % (self.command, self.path, dt))
+
+    # ---- resource lookup
+    def lookup(self, parts):
+        """('root',) ('mem', key) ('file', Entry) ('dir', Entry) ('inside',) ('pending', name) or None"""
+        if not parts:
+            return ("root",)
+        name = parts[0]
+        if is_litter(name):
+            key = "/" + "/".join(parts)
+            return ("mem", key) if key in S.mem else None
+        listing = S.get_listing()
+        e = listing.get(name)
+        if len(parts) == 1:
+            if e:
+                return ("dir", e) if e.isdir else ("file", e)
+            if name in S.pending:
+                return ("pending", name)
+            return None
+        if e and e.isdir:
+            return ("inside",)
+        return None
+
+    # ---- methods
+    def do_OPTIONS(self):
+        self.dispatch(lambda: (self.drain(), self.reply(200, b"", headers={
+            "DAV": "1, 2", "MS-Author-Via": "DAV",
+            "Allow": "OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, DELETE, MKCOL, MOVE, LOCK, UNLOCK"})))
+
+    def entry_xml(self, href, name, isdir, size, mtime, quota=None):
+        res = "<D:resourcetype><D:collection/></D:resourcetype>" if isdir else "<D:resourcetype/>"
+        extra = "" if isdir else ("<D:getcontentlength>%d</D:getcontentlength>"
+                                  "<D:getcontenttype>application/octet-stream</D:getcontenttype>"
+                                  "<D:getetag>\"%s\"</D:getetag>" %
+                                  (size, hashlib.sha1(("%s%d%d" % (name, size, mtime)).encode()).hexdigest()[:16]))
+        if quota:
+            extra += ("<D:quota-available-bytes>%d</D:quota-available-bytes>"
+                      "<D:quota-used-bytes>%d</D:quota-used-bytes>" % (quota[1], quota[0] - quota[1]))
+        return ("<D:response><D:href>%s</D:href><D:propstat><D:prop><D:displayname>%s</D:displayname>%s%s"
+                "<D:getlastmodified>%s</D:getlastmodified><D:creationdate>%s</D:creationdate></D:prop>"
+                "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>" %
+                (escape(href), escape(name), res, extra, httpdate(mtime), isodate(mtime)))
+
+    def do_PROPFIND(self):
+        self.dispatch(self._propfind)
+
+    def _propfind(self):
+        self.read_body()
+        parts = self.parts()
+        r = self.lookup(parts)
+        if r is None:
+            return self.reply(404, b"not found")
+        depth = self.headers.get("Depth", "1")
+        now = time.time()
+        base = "/" + "/".join(urllib.parse.quote(p) for p in parts)
+        xs = []
+        if r[0] == "root":
+            xs.append(self.entry_xml("/", "VarioUltra", True, 0, S.volume_date(), S.get_quota()))
+            if depth != "0":
+                for e in sorted(S.get_listing().values(), key=lambda e: e.name.lower()):
+                    if not is_book(e.name, e.isdir):
+                        continue                    # hidden from the listing, still reachable by name
+                    xs.append(self.entry_xml("/" + urllib.parse.quote(e.name) + ("/" if e.isdir else ""),
+                                             e.name, e.isdir, e.size, e.mtime))
+                for n in S.pending:
+                    if not is_book(n):
+                        continue
+                    xs.append(self.entry_xml("/" + urllib.parse.quote(n), n, False, 0, S.pending[n]))
+        elif r[0] in ("file", "dir"):
+            e = r[1]
+            xs.append(self.entry_xml(base + ("/" if e.isdir else ""), e.name, e.isdir, e.size, e.mtime))
+        elif r[0] == "pending":
+            xs.append(self.entry_xml(base, parts[-1], False, 0, S.pending.get(parts[-1], S.volume_date())))
+        elif r[0] == "inside":
+            return self.reply(404, b"not found")      # folder contents are not shown
+        else:
+            key = r[1]
+            data = S.mem[key]
+            xs.append(self.entry_xml(base + ("/" if data is None else ""), parts[-1], data is None,
+                                     len(data or b""), now))
+            if data is None and depth != "0":
+                pre = key.rstrip("/") + "/"
+                for k, v in S.mem.items():
+                    if k.startswith(pre) and "/" not in k[len(pre):]:
+                        xs.append(self.entry_xml(base + "/" + urllib.parse.quote(k[len(pre):]) +
+                                                 ("/" if v is None else ""), k[len(pre):], v is None,
+                                                 len(v or b""), now))
+        body = ('<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">%s</D:multistatus>'
+                % "".join(xs)).encode()
+        self.reply(207, body, "application/xml; charset=utf-8")
+
+    def do_PROPPATCH(self):
+        def go():
+            body = self.read_body().decode("utf-8", "replace")
+            props = ""
+            href = escape(urllib.parse.urlsplit(self.path).path)
+            xml = ('<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response>'
+                   '<D:href>%s</D:href><D:propstat><D:prop>%s</D:prop><D:status>HTTP/1.1 200 OK</D:status>'
+                   '</D:propstat></D:response></D:multistatus>' % (href, props))
+            self.reply(207, xml.encode(), "application/xml; charset=utf-8")
+        self.dispatch(go)
+
+    def do_LOCK(self):
+        def go():
+            self.read_body()
+            token = "opaquelocktoken:" + hashlib.sha1(self.path.encode() + str(time.time()).encode()).hexdigest()
+            xml = ('<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>'
+                   '<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>'
+                   '<D:owner>vario-drive</D:owner><D:timeout>Second-600</D:timeout><D:locktoken><D:href>%s</D:href>'
+                   '</D:locktoken></D:activelock></D:lockdiscovery></D:prop>' % token)
+            self.reply(200, xml.encode(), "application/xml; charset=utf-8", {"Lock-Token": "<%s>" % token})
+        self.dispatch(go)
+
+    def do_UNLOCK(self):
+        self.dispatch(lambda: (self.drain(), self.reply(204)))
+
+    def do_HEAD(self):
+        self.dispatch(self._get)
+
+    def do_GET(self):
+        self.dispatch(self._get)
+
+    def _get(self):
+        self.drain()
+        r = self.lookup(self.parts())
+        if r is None or r[0] == "inside":
+            return self.reply(404, b"not found")
+        if r[0] in ("root", "dir"):
+            return self.reply(200, b"VarioUltra\n")
+        if r[0] == "pending":
+            return self.reply(200, b"", "application/octet-stream", {"Accept-Ranges": "bytes"})
+        if r[0] == "mem":
+            data = S.mem[r[1]]
+            if data is None:
+                return self.reply(200, b"")
+            return self.reply(200, data, "application/octet-stream")
+        e = r[1]
+        rng = self.headers.get("Range")
+        start, end = 0, e.size - 1
+        code = 200
+        if rng and e.size:
+            m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = min(int(m.group(2)), e.size - 1) if m.group(2) else e.size - 1
+                else:
+                    start = max(0, e.size - int(m.group(2)))
+                if start >= e.size or start > end:
+                    return self.reply(416, b"", headers={"Content-Range": "bytes */%d" % e.size})
+                code = 206
+        path = S.ensure_cached(e) if self.command == "GET" and e.size else None
+        hdrs = {"Accept-Ranges": "bytes", "Last-Modified": httpdate(e.mtime)}
+        length = max(0, end - start + 1) if e.size else 0
+        if code == 206:
+            hdrs["Content-Range"] = "bytes %d-%d/%d" % (start, end, e.size)
+        self.send_response(code)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        for k, v in hdrs.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if path and length:
+            with open(path, "rb") as f:
+                f.seek(start)
+                left = length
+                while left > 0:
+                    chunk = f.read(min(left, 256 * 1024))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+
+    def do_PUT(self):
+        self.dispatch(self._put)
+
+    def _put(self):
+        parts = self.parts()
+        if not parts:
+            self.drain()
+            return self.fail(403, "cannot write the root")
+        name = parts[0]
+        if is_litter(name):
+            data = self.read_body()
+            if len(parts) > 1:
+                parent = "/" + "/".join(parts[:-1])
+                S.mem.setdefault(parent, None)
+            S.mem["/" + "/".join(parts)] = data
+            return self.reply(201)
+        if len(parts) > 1:
+            self.drain()
+            return self.fail(403, "writing inside folders is not allowed")
+        if protected(name) or re.search(r"[\x00-\x1f/\\]", name) or len(name) > 200:
+            self.drain()
+            return self.fail(403, "name not allowed: %r" % name)
+        listing = S.get_listing()
+        if name in listing:
+            self.drain()
+            return self.fail(403, "%s already exists on the display; overwrite is not supported" % name)
+        os.makedirs(TMP, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=TMP, prefix="put-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                    f.write(self.read_body())
+                else:
+                    left = int(self.headers.get("Content-Length") or 0)
+                    while left > 0:
+                        c = self.rfile.read(min(left, 1 << 20))
+                        if not c:
+                            raise ConnectionResetError
+                        f.write(c)
+                        left -= len(c)
+            size = os.path.getsize(tmp)
+            if size == 0:
+                S.pending[name] = time.time()
+                return self.reply(201)
+            t = time.time()
+            S.set_listing(S.backend.push(name, tmp))
+            S.pending.pop(name, None)
+            log("PUT %s %d bytes in %.1fs" % (name, size, time.time() - t))
+            self.reply(201)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def do_DELETE(self):
+        self.dispatch(self._delete)
+
+    def _delete(self):
+        self.drain()
+        parts = self.parts()
+        r = self.lookup(parts)
+        if r is None:
+            return self.reply(404, b"not found")
+        if r[0] == "mem":
+            pre = r[1].rstrip("/") + "/"
+            for k in [k for k in S.mem if k == r[1] or k.startswith(pre)]:
+                del S.mem[k]
+            return self.reply(204)
+        if r[0] == "pending":
+            S.pending.pop(r[1], None)
+            return self.reply(204)
+        if r[0] != "file":
+            return self.fail(403, "only files at the top level can be deleted")
+        if protected(r[1].name):
+            return self.fail(403, "%s is protected" % r[1].name)
+        t = time.time()
+        S.set_listing(S.backend.delete(r[1].name))
+        log("DELETE %s in %.1fs" % (r[1].name, time.time() - t))
+        self.reply(204)
+
+    def do_MKCOL(self):
+        def go():
+            self.drain()
+            parts = self.parts()
+            if parts and is_litter(parts[0]):
+                S.mem["/" + "/".join(parts)] = None
+                return self.reply(201)
+            self.fail(403, "making folders is not allowed")
+        self.dispatch(go)
+
+    def do_COPY(self):
+        self.dispatch(lambda: (self.drain(), self.fail(403, "copy on the display is not supported")))
+
+    def do_MOVE(self):
+        self.dispatch(self._move)
+
+    def _move(self):
+        self.drain()
+        parts = self.parts()
+        dst = self.headers.get("Destination", "")
+        dparts = [x for x in urllib.parse.unquote(urllib.parse.urlsplit(dst).path).split("/") if x]
+        if not parts or not dparts:
+            return self.fail(400, "bad move")
+        r = self.lookup(parts)
+        if r is None:
+            return self.reply(404, b"not found")
+        if is_litter(parts[0]) or is_litter(dparts[0]):
+            if r[0] == "mem" and is_litter(dparts[0]):
+                S.mem["/" + "/".join(dparts)] = S.mem.pop(r[1])
+                return self.reply(201)
+            return self.fail(403, "not moved between display and litter")
+        if len(parts) > 1 or len(dparts) > 1:
+            return self.fail(403, "moves only at the top level")
+        old, new = parts[0], dparts[0]
+        if protected(old) or protected(new) or re.search(r"[\x00-\x1f/\\]", new) or len(new) > 200:
+            return self.fail(403, "name not allowed: %r -> %r" % (old, new))
+        if old == new:
+            return self.reply(204)
+        listing = S.get_listing()
+        if new in listing or new in S.pending:
+            return self.fail(412 if self.headers.get("Overwrite", "T") == "F" else 403,
+                             "%s already exists" % new)
+        if r[0] == "pending":
+            S.pending[new] = S.pending.pop(old)
+            return self.reply(201)
+        if r[0] != "file":
+            return self.fail(403, "only files can be renamed")
+        e = r[1]
+        t = time.time()
+        src = S.ensure_cached(e)
+        S.set_listing(S.backend.push(new, src))          # verifies the size on the display
+        S.set_listing(S.backend.delete(old))
+        log("MOVE %s -> %s in %.1fs" % (old, new, time.time() - t))
+        self.reply(201)
+
+    def do_POST(self):
+        self.dispatch(lambda: (self.drain(), self.reply(405)))
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+
+# ---------------------------------------------------------------- mounting and the main loop
+def run(cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).returncode
+    except Exception as e:
+        log("%s failed: %s" % (cmd[0], e))
+        return 1
+
+
+def is_mounted():
+    try:
+        out = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return False
+    return any((" on %s (" % MOUNTPOINT) in l for l in out.splitlines())
+
+
+def do_unmount():
+    if not is_mounted():
+        return
+    r = run(["/sbin/umount", MOUNTPOINT], 20)
+    if r != 0 and is_mounted():
+        r = run(["/usr/sbin/diskutil", "unmount", "force", MOUNTPOINT], 30)
+    if is_mounted():
+        r = run(["/sbin/umount", "-f", MOUNTPOINT], 20)
+    log("unmount -> %d (mounted now: %s)" % (r, is_mounted()))
+
+
+def notify(text):
+    if not QUIET:
+        run(["/usr/bin/osascript", "-e", 'display notification "%s" with title "VarioUltra"' % text], 15)
+
+
+class Daemon:
+    def __init__(self):
+        self.srv = None
+        self.thread = None
+        self.up = False            # we are serving for a plugged-in display
+        self.ejected = False
+        self.last_fail = 0.0
+
+    def start(self):
+        os.makedirs(TMP, exist_ok=True)
+        S.clear_cache()
+        S.listing, S.mem, S.pending = None, {}, {}
+        S.set_listing(S.backend.list())                  # first listing before anything is mounted
+        S.quota = None
+        S.get_quota()                                    # free space, fetched once in the background
+        self.srv = Server(("127.0.0.1", PORT), Handler)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+        self.up = True
+        self.ejected = False
+        log("display present: serving on 127.0.0.1:%d (%d items)" % (PORT, len(S.listing)))
+        if not NOMOUNT:
+            os.makedirs(MOUNTPOINT, exist_ok=True)
+            r = run(["/sbin/mount_webdav", "-S", "-v", "VarioUltra", "http://127.0.0.1:%d/" % PORT, MOUNTPOINT], 60)
+            log("mount_webdav -> %d" % r)
+            if r == 0:
+                notify("VarioUltra connected")
+            else:
+                do_unmount()
+                self.stop()
+                raise DevError("mount failed")
+
+    def stop(self):
+        if not NOMOUNT:
+            do_unmount()
+        if self.srv:
+            self.srv.shutdown()
+            self.srv.server_close()
+        self.srv = None
+        self.up = False
+        S.clear_cache()
+        shutil.rmtree(TMP, ignore_errors=True)
+        log("stopped serving")
+
+    def loop(self):
+        while True:
+            try:
+                present = S.backend.present()
+                if present and not self.up:
+                    if time.time() - self.last_fail > 15:
+                        try:
+                            self.start()
+                        except DevError as e:
+                            self.last_fail = time.time()
+                            log("could not start: %s" % e)
+                            if self.up:
+                                self.stop()
+                elif not present and self.up:
+                    log("display unplugged")
+                    self.stop()
+                elif present and self.up and not NOMOUNT and not self.ejected and not is_mounted():
+                    log("volume was ejected; will not remount until the display is replugged")
+                    self.ejected = True
+            except Exception as e:
+                log("loop error: %s: %s" % (type(e).__name__, e))
+            time.sleep(3)
+
+
+def main():
+    global S
+    os.makedirs(STATE, exist_ok=True)
+    S = State(FakeBackend(FAKE) if FAKE else DeviceBackend())
+    d = Daemon()
+
+    def bye(*a):
+        log("signal: shutting down")
+        try:
+            d.stop() if d.up else (None if NOMOUNT else do_unmount())
+        finally:
+            os._exit(0)
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+    if not NOMOUNT:
+        do_unmount()                                       # never leave a dead mount from an earlier run
+    log("vario-drive started (%s)" % ("fake backend " + FAKE if FAKE else "real display"))
+    d.loop()
+
+
+if __name__ == "__main__":
+    main()

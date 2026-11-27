@@ -1,0 +1,86 @@
+#!/bin/zsh
+# vario-sync — a drop folder that loads books onto the BAUM VarioUltra over USB (PTP),
+# automatically when you plug it in. No kernel extension.
+#
+#   Drop a file in ~/VarioUltra. On plug-in (or when you add a file) it is copied onto the
+#   device's Flashdisk. Ebooks (EPUB, MOBI, AZW3, FB2, HTML, ODT ...) are auto-converted to RTF
+#   first with Calibre, so they open in the device's reader. Already-readable files (TXT, RTF,
+#   DOC/DOCX, BRF, PDF) are copied straight across. Your originals stay in the folder.
+#
+# Limits, honestly: the device's firmware does NOT report its files back to the Mac over this
+#   link, so this PUSHES only — you can't browse/pull the device's files here. And DRM-locked
+#   Kindle books can't be converted or opened (Amazon's lock); only DRM-free books work.
+#
+# Safe to run often: does nothing unless the device is plugged in. Never deletes anything, on the
+# Mac or the device.
+export PATH="/opt/homebrew/bin:$PATH"
+FOLDER="$HOME/VarioUltra"
+STATE="$HOME/.local/state/vario"; LOG="$STATE/sync.log"; MANIFEST="$STATE/pushed"; CACHE="$STATE/converted"
+mkdir -p "$FOLDER" "$STATE" "$CACHE"; touch "$MANIFEST"
+log(){ print -r -- "$(date '+%F %T') $*" >> "$LOG" }
+EBC="/Applications/calibre.app/Contents/MacOS/ebook-convert"; command -v ebook-convert >/dev/null && EBC="ebook-convert"
+
+READABLE="txt rtf doc docx brf pdf xls xlsx ppt pptx"           # device opens these directly
+CONVERT="epub mobi azw azw3 azw4 kfx fb2 lit pdb prc html htmlz xhtml odt cbz cbr"  # convert to RTF first
+
+# Cheap presence check — ioreg does NOT claim the USB interface, so braille is never disturbed.
+ioreg -r -n VarioUltra20 2>/dev/null | grep -q VarioUltra20 || { rm -f "$STATE/present"; exit 0 }
+
+# One sync at a time (mkdir is atomic; macOS has no flock). Clear a stale lock > 10 min old.
+LOCK="$STATE/lock.d"
+[ -d "$LOCK" ] && [ -z "$(find "$LOCK" -maxdepth 0 -mmin -10 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null
+mkdir "$LOCK" 2>/dev/null || exit 0
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+VARIO="${VARIO_CMD:-$HOME/.local/bin/vario}"
+shoo(){ killall -9 PTPCamera ptpcamerad mscamerad 2>/dev/null; sleep 0.3 }
+
+push(){  # push a local file onto the device; returns 0 if it landed (or was already there)
+  shoo
+  # `vario put` uploads, reads the file back and compares it (3 tries); 0 only when checked.
+  # Exit 3 = a file of that name is already there: accept it only if it matches this file.
+  local out rc; out=$("$VARIO" put "$1" 2>&1); rc=$?
+  log "vario put ${1:t}: $out"
+  [ $rc -eq 0 ] && return 0
+  [ $rc -eq 3 ] && "$VARIO" check "$1" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# Read-only backup of every file on the display into ~/VarioUltra/Backup (never deletes anything).
+# Runs when the device has just appeared, then at most once an hour while it stays connected.
+# (The drop-folder scan below only takes plain files at the top level, so Backup/ is ignored.)
+VM="$HOME/.local/bin/vario-mtp"
+if [ -x "$VM" ] && { [ ! -e "$STATE/present" ] || [ -z "$(find "$STATE/lastbackup" -mmin -60 2>/dev/null)" ]; }; then
+  bout=$("$VM" backup 2>&1 | tail -1); log "backup: $bout"
+  : > "$STATE/lastbackup"   # also after a failure, so a bad link is not hammered every 8 s
+fi
+
+pushed=0
+for p in "$FOLDER"/*(.N); do
+  f=${p:t}; ext=${(L)f:e}
+  key="$f  $(stat -f '%z %m' "$p")"
+  grep -qxF "$key" "$MANIFEST" && continue
+
+  if [[ " $CONVERT " == *" $ext "* ]]; then
+    # Ebook -> RTF with Calibre, then push the RTF.
+    if [ ! -x "$EBC" ] && ! command -v ebook-convert >/dev/null; then
+      log "SKIP $f: Calibre not installed yet (ebook-convert missing)"; continue
+    fi
+    rtf="$CACHE/${f:r}.rtf"
+    if "$EBC" "$p" "$rtf" >/dev/null 2>"$CACHE/.err"; then
+      if push "$rtf"; then print -r -- "$key" >> "$MANIFEST"; log "converted+pushed ${f:r}.rtf"; pushed=$((pushed+1))
+      else log "FAILED push ${f:r}.rtf"; fi
+    else
+      if grep -qi 'DRM' "$CACHE/.err"; then log "SKIP $f: DRM-protected (cannot convert a locked book)"
+      else log "FAILED convert $f: $(tail -1 "$CACHE/.err" 2>/dev/null)"; fi
+      print -r -- "$key" >> "$MANIFEST"   # don't retry a hopeless file every tick
+    fi
+  elif [[ " $READABLE " == *" $ext "* ]] || true; then
+    # Already readable (or unknown — push as-is and let the user decide).
+    if push "$p"; then print -r -- "$key" >> "$MANIFEST"; log "pushed $f"; pushed=$((pushed+1))
+    else log "FAILED push $f"; fi
+  fi
+done
+
+if [ ! -e "$STATE/present" ]; then : > "$STATE/present"; log "connected (pushed $pushed)"; fi
+[ $pushed -gt 0 ] && log "sync done, $pushed file(s)"
+exit 0

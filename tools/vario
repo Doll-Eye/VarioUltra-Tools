@@ -1,0 +1,47 @@
+#!/bin/zsh
+# vario — read and write the BAUM VarioUltra's Flashdisk from the Mac over USB (PTP).
+# macOS's camera service keeps grabbing the device, so we shoo it off before each call.
+export PATH="/opt/homebrew/bin:$PATH"
+shoo(){ [ -n "$VARIO_NOSHOO" ] && return 0; killall -9 PTPCamera ptpcamerad mscamerad 2>/dev/null; sleep 0.3; }
+GP="${VARIO_GPHOTO2:-gphoto2}"; VM="${VARIO_MTP:-$HOME/.local/bin/vario-mtp}"
+
+# Is <name> in the display's root listing? (listing only)
+on_display(){ local l; while IFS= read -r l; do [[ "$l" == "$1  ("* || "$l" == "[folder] $1" ]] && return 0; done < <("$VM" ls 2>/dev/null); return 1 }
+
+# Read <name> back into a temp folder and compare it with <src>. 0 = identical.
+readback_ok(){
+  local src="$1" name="${1:t}" d rc
+  d=$(mktemp -d "${TMPDIR:-/tmp}/vario-check.XXXXXX") || return 2
+  "$VM" get "$name" "$d/$name" >/dev/null 2>&1 && cmp -s "$src" "$d/$name"; rc=$?
+  rm -rf "$d"; return $rc
+}
+
+# put: upload, read back, compare byte for byte; on a mismatch delete our copy and try again (3 tries).
+# Exit 0 = checked and identical; 1 = still different after 3 tries (copy deleted); 2 = bad use;
+# 3 = a file of that name is already on the display (nothing uploaded, nothing deleted).
+checked_put(){
+  local src="$1" name="${1:t}" n why="" out rc
+  [ -f "$src" ] || { echo "vario put: no such file: $src"; return 2; }
+  if on_display "$name"; then echo "NOT UPLOADED: $name is already on the display; delete it first (or use: vario check $src)"; return 3; fi
+  for n in 1 2 3; do
+    shoo
+    out=$(env LANG=C "$GP" --folder /store_00010001 --upload-file "$src" 2>&1); rc=$?
+    if [ $rc -ne 0 ]; then why="upload error (exit $rc)"
+    elif readback_ok "$src"; then
+      echo "checked: $name is on the display and matches the original (try $n of 3)"; return 0
+    else why="read-back differs from the original"; fi
+    "$VM" del "$name" >/dev/null 2>&1    # only the file just uploaded in this call
+  done
+  if on_display "$name"; then "$VM" del "$name" >/dev/null 2>&1; fi
+  echo "FAILED: $name did not check out after 3 tries ($why); the copy was removed from the display"; return 1
+}
+case "$1" in
+  ls)    "$HOME/.local/bin/vario-mtp" ls ;;
+  space) shoo; env LANG=C "$GP" --storage-info 2>&1 | grep -iE 'capacity|free|description' ;;
+  get)   "$HOME/.local/bin/vario-mtp" get "$2" "${3:-.}" ;;  # vario get <filename> [dest]  (default: current folder)
+  put)   checked_put "$2"; exit $? ;;   # vario put <localfile>: upload, read back, compare, retry (3 tries)
+  put-raw) shoo; env LANG=C "$GP" --folder /store_00010001 --upload-file "$2" ;;  # the old unchecked upload
+  check) if readback_ok "$2"; then echo "checked: ${2:t} on the display matches"; else echo "DIFFERS or missing: ${2:t}"; exit 1; fi ;;
+  del)   shoo; env LANG=C "$GP" --delete-file "$2" ;;
+  *) echo "usage: vario ls | space | get <name> | put <localfile> | put-raw <localfile> | check <localfile> | del <name>" ;;
+esac
