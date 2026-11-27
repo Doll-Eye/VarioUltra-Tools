@@ -18,6 +18,7 @@ Putting files on the display, or applying an update, can leave it unable to star
 - **build/work/tool**: helper tools to retarget and check assemblies for the Compact Framework.
 - **tools/**: Mac command-line tools: `vario` (put, list and get files), `vario-sync` (copy a drop folder onto the display), `vario-drive` (show the display as a WebDAV disk), `vario-mtp.py` (direct MTP over USB, including a backup command), `vario-link` (Bluetooth file link, Swift), and small firmware inspection scripts. The `.plist` files are example launchd agents with the author's home folder in them; change the paths.
 - **mac/VarioBooks**: Vario Books, a Swift Mac app that finds books on Bookshare and sends them to the display. It uses **your own Bookshare sign-in** and is meant for **Bookshare members' own reading**. It does not bypass Bookshare's terms; follow them and your country's copyright law. No Bookshare key or account details are included.
+  It also has **Send to VarioUltra**: select a file in Finder, or text or a link in any app, or be on a page in Safari, then press Control-Option-Command-V (or choose Send to VarioUltra from the right-click menu or the Services menu). Web pages, PDF, Word, RTF, HTML, EPUB and text go to the display as a .txt with a contents file; for Safari's page with nothing selected use Control-Option-Command-P. See mac/VarioBooks/README.md.
 - **docs/** and **dist/*.md**: notes on how modules load, recovery, the USB drive, the Bluetooth link, and install steps.
 
 ## Status

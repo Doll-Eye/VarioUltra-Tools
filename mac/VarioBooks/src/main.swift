@@ -26,6 +26,12 @@ if argv.count > 1, argv[1].hasPrefix("--") {
         let d = Delivery(); let t = try! String(contentsOfFile: argv[2], encoding: .utf8)
         let f = try! d.drop(text: t, name: Naming.fileName(title: argv[3], authors: [argv[4]]))
         out("\(f.path) \(d.status(of: f))")
+    case "--send":
+        // --send <file | https://page | text:some words>  (uses VARIO_BOOKS_DROP; prints title, name, sizes)
+        let a = argv[2]
+        let input: SendInput = a.hasPrefix("http") ? .page(URL(string: a)!) : a.hasPrefix("text:") ? .text(String(a.dropFirst(5))) : .file(URL(fileURLWithPath: a))
+        do { let r = try Sender.run(input, delivery: Delivery()); out("title: \(r.title)\nfile: \(r.file.lastPathComponent)\nbytes: \(r.size) headings: \(r.headings) state: \(r.state)") }
+        catch { out("ERROR \(error)") }
     case "--status": out("\(Delivery().status(of: URL(fileURLWithPath: argv[2])))")
     default: out("unknown")
     }
@@ -72,8 +78,22 @@ final class Controller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         buildMenu()
         showPage()
         if ProcessInfo.processInfo.environment["VARIOBOOKS_PAGETEST"] != nil { pageTest(); return }
+        NSApp.servicesProvider = SendService.shared
+        NSUpdateDynamicServices()
+        // Started by a service call, the app stays out of sight; started by the user (it is then the active app) it opens its window.
+        var waited = 0
+        func decide() {
+            if SendService.shared.serviceSeen { return }
+            if NSApp.isActive || waited >= 16 { Log.write("window: opened (\(NSApp.isActive ? "started by the user" : "no service call came"))"); showWindow() } else { waited += 1; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { decide() } }
+        }
+        decide()
+    }
+    func showWindow() {
+        SendService.shared.windowShown = true
+        NSApp.setActivationPolicy(.regular)
         window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
     }
+    func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows f: Bool) -> Bool { if !f { showWindow() }; return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ n: Notification) { Log.write("app quit"); for u in scratch { try? FileManager.default.removeItem(at: u) } }
 
@@ -85,6 +105,7 @@ final class Controller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         }
         add("Vario Books", [("Hide Vario Books", #selector(NSApplication.hide(_:)), "h"), ("Quit Vario Books", #selector(NSApplication.terminate(_:)), "q")])
         add("Edit", [("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"), ("Paste", #selector(NSText.paste(_:)), "v"), ("Select All", #selector(NSText.selectAll(_:)), "a")])
+        add("Send", [("Send Safari's Page to VarioUltra", #selector(SendService.menuSafariPage), "")], target: SendService.shared)
         add("Book", [("Search", #selector(menuSearch), "f"), ("Read Synopsis", #selector(menuDetails), "i")], target: self)
     }
     @objc func menuSearch() { retry = nil; signingIn = false; if web.url?.host?.hasSuffix("bookshare.org") == true { showPage() } else { js("vb.focusSearch()") } }
@@ -309,5 +330,5 @@ final class Controller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
 
 let app = NSApplication.shared
 let controller = MainActor.assumeIsolated { Controller() }
-MainActor.assumeIsolated { app.delegate = controller; app.setActivationPolicy(.regular) }
+MainActor.assumeIsolated { app.delegate = controller; app.setActivationPolicy(.accessory) }
 app.run()

@@ -4,7 +4,7 @@ import Foundation
 /// state files to tell whether it has reached the display. The app never talks to the display.
 struct Delivery {
     // A setting in code (not in the interface). Tests point both at temporary folders.
-    var dropFolder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VARIOBOOKS_DROP"] ?? NSHomeDirectory() + "/VarioUltra")
+    var dropFolder = URL(fileURLWithPath: (ProcessInfo.processInfo.environment["VARIO_BOOKS_DROP"] ?? ProcessInfo.processInfo.environment["VARIOBOOKS_DROP"]) ?? NSHomeDirectory() + "/VarioUltra")
     var stateFolder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VARIOBOOKS_STATE"] ?? NSHomeDirectory() + "/.local/state/vario")
 
     enum Where { case onDisplay, displayPluggedIn, queued }

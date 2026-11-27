@@ -19,6 +19,23 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSAppleEventsUsageDescription</key><string>Vario Books reads the address of the page in front in Safari, so it can send that page to the VarioUltra.</string>
+<key>NSServices</key><array>
+<dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Send to VarioUltra</string></dict>
+<key>NSMessage</key><string>sendToVarioUltra</string>
+<key>NSPortName</key><string>Vario Books</string>
+<key>NSKeyEquivalent</key><dict><key>default</key><string>@~^v</string></dict>
+<key>NSSendTypes</key><array><string>public.url</string><string>public.utf8-plain-text</string><string>NSStringPboardType</string></array>
+<key>NSSendFileTypes</key><array><string>public.item</string></array>
+</dict>
+<dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Send Safari's Page to VarioUltra</string></dict>
+<key>NSMessage</key><string>sendSafariPage</string>
+<key>NSPortName</key><string>Vario Books</string>
+<key>NSKeyEquivalent</key><dict><key>default</key><string>@~^p</string></dict>
+</dict>
+</array>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><false/></dict>
 </dict></plist>
 P
