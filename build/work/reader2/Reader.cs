@@ -22,9 +22,61 @@ namespace ReaderBody
         public static MenuHook MenuClick;
     }
 
+    // BAUM's word wrap (nt.dll Braille.FormatNoWordWrap, used when a text box has ShowWholeWords on): the braille line is
+    // padded with spaces so that a word that would be split at the end of a display segment starts the next one. The
+    // braille object then counts in the padded line (brl_cursor, StartPos), so a column there is not a character offset
+    // in the text. This is a copy of its logic that also records where every character lands.
+    public static class WordWrapMap
+    {
+        // map[i] = place of s[i] in the padded line (map[s.Length] = the end of the last word); plen = padded length.
+        public static int[] Build(string s, int cells, out int plen)
+        {
+            int[] map = new int[s.Length + 1];
+            StringBuilder sb = new StringBuilder();
+            int num = 0, o = 0;
+            if (cells < 1) cells = 1;
+            string[] words = s.Split(' ');
+            for (int w = 0; w < words.Length; w++)
+            {
+                string t = words[w];
+                if (num + t.Length > cells) { sb.Append(' ', cells - num); num = 0; }
+                int at = sb.Length;
+                sb.Append(t);
+                num += t.Length;
+                for (int k = 0; k < t.Length; k++) map[o + k] = at + k;
+                map[o + t.Length] = sb.Length;
+                while (num >= cells) num -= cells;
+                if (num > 0) { sb.Append(' '); num++; }
+                o += t.Length + 1;
+            }
+            plen = sb.Length;
+            return map;
+        }
+
+        // The padded place of character i.
+        public static int Forward(int[] map, int i)
+        {
+            if (i < 0) i = 0;
+            if (i >= map.Length) i = map.Length - 1;
+            return map[i];
+        }
+
+        // The character shown at padded place p; in a padding gap, the first character after it.
+        public static int Back(int[] map, int p)
+        {
+            int best = -1;
+            for (int i = 0; i < map.Length; i++)
+            {
+                if (map[i] == p) best = i;
+                else if (map[i] > p) { if (best < 0) best = i; break; }
+            }
+            return best < 0 ? map.Length - 1 : best;
+        }
+    }
+
     public static class Info
     {
-        public const string Version = "1.8";
+        public const string Version = "1.9";
         public static string Source = "built-in";
         public static string Label { get { return Source + " " + Version; } }
     }
@@ -913,6 +965,7 @@ namespace ReaderBody
             box.Name = "BookText";
             box.Multiline = true;
             box.ReadOnly = true;
+            box.ShowWholeWords = true;     // BAUM's word wrap: words are not split at the end of the braille display (Reader 1.9)
             box.Location = new Point(0, 0);
             box.Size = new Size(200, 200);
             this.Controls.Add(box);
@@ -1002,6 +1055,20 @@ namespace ReaderBody
                     else { bv.Invoke(bo, null); tried += " bind_vcursor=ok"; }
                 }
                 catch (Exception ex) { tried += " bind_vcursor=" + ex.GetType().Name; }
+                // 1b. bind_vcursor sets the column as a character offset; the braille object counts in the padded line
+                try
+                {
+                    int ln, col, rawStart, lineLen; string label, lineText;
+                    if (BoLine(bo, out ln, out col, out rawStart, out lineLen, out label, out lineText))
+                    {
+                        int plen;
+                        int[] map = WordWrapMap.Build(label + lineText, WrapCells(), out plen);
+                        int padded = WordWrapMap.Forward(map, Math.Min(box.SelectionStart - rawStart, lineLen) + (ln == 0 ? label.Length : 0));
+                        FieldInfo bc = FindField(bo, "brl_cursor");
+                        if (bc != null) { bc.SetValue(bo, padded); tried += " padded=" + padded.ToString(); }
+                    }
+                }
+                catch (Exception ex) { tried += " padded=" + ex.GetType().Name; }
                 // 2. say it was a cursor move, so the window slides to show the caret
                 try
                 {
@@ -1109,6 +1176,61 @@ namespace ReaderBody
 
         // The braille output object's own place (line and column), as an offset in the whole text; -1 when it cannot be read.
         // This is what the display shows, and it is not touched by the caret resets.
+        private int WrapCells()
+        {
+            try
+            {
+                FieldInfo f = typeof(nt.Braille).GetField("BrlDev_intern", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                object dev = f == null ? null : f.GetValue(null);
+                PropertyInfo pi = dev == null ? null : dev.GetType().GetProperty("CellCnt", AnyInst);
+                if (pi != null) { object v = pi.GetValue(dev, null); if (v is int && (int)v > 0) return (int)v; }
+            }
+            catch (Exception) { }
+            return 20;
+        }
+
+        // The braille object's line number, column (in its padded line, label included), where that line starts in box.Text,
+        // its length, its label and its text. False when it cannot be read.
+        private bool BoLine(object bo, out int ln, out int col, out int rawStart, out int lineLen, out string label, out string lineText)
+        {
+            ln = 0; col = 0; rawStart = 0; lineLen = 0; label = ""; lineText = "";
+            object line = GetMember(bo, "brl_cursor_line"), cur = GetMember(bo, "brl_cursor");
+            if (!(line is int) || !(cur is int)) return false;
+            ln = (int)line; col = (int)cur;
+            object lb = GetMember(bo, "Label");
+            label = lb as string; if (label == null) label = "";
+            string w = box.Text;
+            int p = 0;
+            for (int k = 0; k < ln; k++)
+            {
+                int e = w.IndexOf('\n', p);
+                if (e < 0) return false;
+                p = e + 1;
+            }
+            int lineEnd = w.IndexOf('\r', p);
+            if (lineEnd < 0) lineEnd = w.Length;
+            rawStart = p; lineLen = lineEnd - p; lineText = w.Substring(p, lineLen);
+            return true;
+        }
+
+        // The character offset in the line (label not counted) that a column of the padded line stands for.
+        private int RealCol(int ln, int col, string label, string lineText)
+        {
+            int plen;
+            int[] map = WordWrapMap.Build(label + lineText, WrapCells(), out plen);
+            int u = WordWrapMap.Back(map, col) - (ln == 0 ? label.Length : 0);
+            return Math.Max(0, Math.Min(lineText.Length, u));
+        }
+
+        private int RawToAbs(int raw)
+        {
+            string w = box.Text;
+            raw = Math.Min(raw, w.Length);
+            int cr = 0;
+            for (int i = 0; i < raw; i++) if (w[i] == '\r') cr++;
+            return Math.Max(0, Math.Min(text.Length - 1, wStart + raw - cr));
+        }
+
         private int BoAbs()
         {
             try
@@ -1116,23 +1238,31 @@ namespace ReaderBody
                 object fr = GetMember(box, "formReaderTextBox");
                 object bo = fr == null ? null : GetMember(fr, "BO");
                 if (bo == null) return -1;
-                object line = GetMember(bo, "brl_cursor_line"), cur = GetMember(bo, "brl_cursor");
-                if (!(line is int) || !(cur is int)) return -1;
-                int ln = (int)line, col = (int)cur;
-                string w = box.Text;
-                int p = 0;
-                for (int k = 0; k < ln; k++)
-                {
-                    int e = w.IndexOf('\n', p);
-                    if (e < 0) return -1;
-                    p = e + 1;
-                }
-                int lineEnd = w.IndexOf('\r', p);
-                if (lineEnd < 0) lineEnd = w.Length;
-                if (col < 0 || p + col > lineEnd) return -1;
-                int sel = p + col, cr = 0;
-                for (int i = 0; i < sel; i++) if (w[i] == '\r') cr++;
-                return Math.Max(0, Math.Min(text.Length - 1, wStart + sel - cr));
+                int ln, col, p, len; string label, lt;
+                if (!BoLine(bo, out ln, out col, out p, out len, out label, out lt)) return -1;
+                int real = RealCol(ln, col, label, lt);
+                return RawToAbs(p + real);
+            }
+            catch (Exception) { return -1; }
+        }
+
+        // When the caret is exactly where the braille object's own panning left it (bind_textcursor: line start plus its
+        // padded column, which is wrong whenever padding comes before it), the place is the braille object's column
+        // mapped back through the padding. Otherwise (a caret set by this Reader, which is a true offset) -1.
+        private int PannedAbs(int sel)
+        {
+            try
+            {
+                object fr = GetMember(box, "formReaderTextBox");
+                object bo = fr == null ? null : GetMember(fr, "BO");
+                if (bo == null) return -1;
+                int ln, col, p, len; string label, lt;
+                if (!BoLine(bo, out ln, out col, out p, out len, out label, out lt)) return -1;
+                int expected = ln == 0 ? Math.Max(0, col - label.Length) : p + col;
+                if (sel != Math.Min(expected, box.Text.Length)) return -1;
+                int real = RealCol(ln, col, label, lt);
+                if (p + real == sel) return -1;
+                return RawToAbs(p + real);
             }
             catch (Exception) { return -1; }
         }
@@ -1296,10 +1426,9 @@ namespace ReaderBody
         {
             string w = box.Text;
             int sel = Math.Min(box.SelectionStart, w.Length);
-            int cr = 0;
-            for (int i = 0; i < sel; i++) if (w[i] == '\r') cr++;
-            int local = sel - cr;
-            return Math.Max(0, Math.Min(text.Length - 1, wStart + local));
+            int pa = PannedAbs(sel);
+            if (pa >= 0) return pa;
+            return RawToAbs(sel);
         }
 
         private void OnBoxGotFocus(object sender, EventArgs e)
