@@ -29,13 +29,24 @@ enum MarkupToText {
         "level", "level1", "level2", "level3", "level4", "level5", "level6", "line", "linegroup", "poem", "caption", "figure", "aside", "header", "footer"]
     static let skip: Set<String> = ["script", "style", "head", "title", "pagenum", "noteref_"]
 
+    /// A heading line starts with this private-use character and one digit (its level, 0 = a title-page line that is not listed);
+    /// `Converter.finish` removes both and records the heading.
+    static let mark: Character = "\u{E000}"
+    static func level(of tag: String) -> Int {
+        switch tag {
+        case "h1", "h2", "h3", "h4", "h5", "h6": return Int(String(tag.last!))!
+        case "doctitle", "docauthor", "covertitle": return 0
+        default: return 2
+        }
+    }
+
     /// Returns lines; a nil entry is a blank line.
     static func lines(_ src: String) -> [String?] {
-        var out: [String?] = []; var cur = ""; var headingDepth = 0; var skipDepth = 0; var skipTag = ""
+        var out: [String?] = []; var cur = ""; var headingDepth = 0; var headingLevel = 1; var skipDepth = 0; var skipTag = ""
         func flush() {
             let t = cur.replacingOccurrences(of: "[\\s\\x{00A0}]+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
             cur = ""; if t.isEmpty { return }
-            if headingDepth > 0 { while out.last.map({ $0 != nil }) ?? false { out.append(nil) }; out.append(t); out.append(nil) }
+            if headingDepth > 0 { while out.last.map({ $0 != nil }) ?? false { out.append(nil) }; out.append("\(mark)\(headingLevel)" + t); out.append(nil) }
             else { out.append(t) }
         }
         guard let tagRx = try? NSRegularExpression(pattern: "<!--.*?-->|<[?!][^>]*>|<!\\[CDATA\\[(.*?)\\]\\]>|<(/?)([A-Za-z][A-Za-z0-9:_-]*)([^>]*?)(/?)>", options: [.dotMatchesLineSeparators]) else { return [] }
@@ -55,12 +66,33 @@ enum MarkupToText {
                 if let a = BookshareParser.rx("alt=\"([^\"]+)\"", attrs).first?[1], a.count > 1 { cur += " [Image: \(TextTools.entities(a))] " }
                 continue
             }
-            if headings.contains(tag) { flush(); if closing { headingDepth = max(0, headingDepth - 1) } else if !selfClose { headingDepth += 1 }; continue }
+            if headings.contains(tag) {
+                flush()
+                if closing { headingDepth = max(0, headingDepth - 1) } else if !selfClose { if headingDepth == 0 { headingLevel = level(of: tag) }; headingDepth += 1 }
+                continue
+            }
             if blocks.contains(tag) { flush() }
         }
         if pos < ns.length, skipDepth == 0 { cur += TextTools.entities(ns.substring(from: pos)) }
         flush()
         return out
+    }
+}
+
+/// One line of the contents file (.toc) written next to a book: where the heading line starts, how deep it is, its text.
+/// `offset` counts UTF-16 code units from the start of the text, which is how the Reader on the display counts characters.
+struct TocEntry: Equatable { var offset: Int; var level: Int; var title: String }
+
+/// The finished text of a book and the headings found in its structure.
+struct Converted { var text: String; var toc: [TocEntry] }
+
+enum TocFile {
+    /// The format is defined in docs/MODULES.md ("Contents files"). The date field is "-": the Mac does not know the date
+    /// the display will give the file, so the Reader checks only the size for a file that came from here.
+    static func contents(_ c: Converted) -> String {
+        var s = "VARIOTOC 1\t\(c.text.utf8.count)\t-\n"
+        for e in c.toc { s += "\(e.offset)\t\(e.level)\t\(e.title)\n" }
+        return s
     }
 }
 
@@ -77,7 +109,7 @@ enum Converter {
 
     /// Opens a downloaded file (zip or plain) and returns the finished text of the book.
     /// `work` is a fresh empty folder owned by the caller, which deletes it afterwards.
-    static func bookText(from file: URL, work: URL, password: String?) throws -> String {
+    static func bookText(from file: URL, work: URL, password: String?) throws -> Converted {
         let fm = FileManager.default
         let pkg = work.appendingPathComponent("pkg"); try fm.createDirectory(at: pkg, withIntermediateDirectories: true)
         let magic = (try? FileHandle(forReadingFrom: file).read(upToCount: 4)) ?? Data()
@@ -107,14 +139,14 @@ enum Converter {
         if let brf = files.first(where: { ["brf", "brl"].contains($0.pathExtension.lowercased()) }) {
             files = files.filter { ["brf", "brl"].contains($0.pathExtension.lowercased()) }.sorted { $0.path < $1.path }
             _ = brf
-            return files.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+            return Converted(text: files.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n"), toc: [])
         }
         if let docx = files.first(where: { $0.pathExtension.lowercased() == "docx" }) {
             let calibre = "/Applications/calibre.app/Contents/MacOS/ebook-convert"
             let out = work.appendingPathComponent("word.txt")
             guard fm.isExecutableFile(atPath: calibre), run(calibre, [docx.path, out.path, "--txt-output-formatting=plain"]).0 == 0,
                   let t = try? String(contentsOf: out, encoding: .utf8) else { throw ConvertError.failed("A Word file came back, but Calibre is needed to read it.") }
-            return t
+            return Converted(text: t, toc: [])
         }
         throw ConvertError.failed("The downloaded package held no book I can read.")
     }
@@ -126,7 +158,7 @@ enum Converter {
     static func bodyOf(_ s: String) -> String { s }
 
     /// EPUB: read container.xml -> package file -> spine, then each page in order.
-    static func epubText(_ root: URL) throws -> String {
+    static func epubText(_ root: URL) throws -> Converted {
         let container = root.appendingPathComponent("META-INF/container.xml")
         guard let c = try? String(contentsOf: container, encoding: .utf8),
               let opfPath = BookshareParser.rx("full-path=\"([^\"]+)\"", c).first?[1] else { throw ConvertError.failed("The EPUB has no package file.") }
@@ -149,14 +181,32 @@ enum Converter {
         return finish(all)
     }
 
-    /// Tidy: no run of more than one blank line, no blank lines at the ends, UTF-8 with Unix line ends.
-    static func finish(_ lines: [String?]) -> String {
+    /// Tidy: no run of more than one blank line, no blank lines at the ends, UTF-8 with Unix line ends. Also lists the headings
+    /// (see MarkupToText.mark) with the offset of the start of each heading line in the finished text.
+    static func finish(_ lines: [String?]) -> Converted {
         var out: [String] = []; var blank = true
+        var heads: [(Int, Int, String)] = []        // index in out, level, title
         for l in lines {
-            if let t = l { out.append(t); blank = false } else if !blank { out.append(""); blank = true }
+            if var t = l {
+                if t.first == MarkupToText.mark {
+                    let level = Int(String(t[t.index(after: t.startIndex)])) ?? 2
+                    t = String(t.dropFirst(2))
+                    if level > 0 { heads.append((out.count, level, t)) }
+                }
+                out.append(t); blank = false
+            } else if !blank { out.append(""); blank = true }
         }
         while out.last == "" { out.removeLast() }
-        return out.joined(separator: "\n") + "\n"
+        var starts: [Int] = []; var off = 0
+        for l in out { starts.append(off); off += l.utf16.count + 1 }
+        var toc: [TocEntry] = []
+        for (i, level, t0) in heads where i < out.count {
+            var t = t0.replacingOccurrences(of: "[\\t\\r\\n\\f]", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+            if t.utf16.count > 60 { t = String(decoding: Array(t.utf16.prefix(60)), as: UTF16.self).trimmingCharacters(in: .whitespaces) }
+            if t.isEmpty || (toc.last.map { $0.title.lowercased() == t.lowercased() } ?? false) { continue }
+            toc.append(TocEntry(offset: starts[i], level: level, title: t))
+        }
+        return Converted(text: out.joined(separator: "\n") + "\n", toc: toc)
     }
 }
 

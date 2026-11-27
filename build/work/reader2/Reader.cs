@@ -24,7 +24,7 @@ namespace ReaderBody
 
     public static class Info
     {
-        public const string Version = "1.7";
+        public const string Version = "1.8";
         public static string Source = "built-in";
         public static string Label { get { return Source + " " + Version; } }
     }
@@ -448,6 +448,7 @@ namespace ReaderBody
                     int i = list.SelectedIndex;
                     if (i >= 0 && i < paths.Count) { Log.W("open " + paths[i]); OpenBook(paths[i]); }
                 }
+                else if (ListKeys.Vertical(list, ie)) consumed = true;
                 else if (ie.IsCommand("B97,B907") || ie.IsCommand("'delete'"))
                 {
                     // BAUM's file manager deletes with B7+Space (shortcut "B79" in FileManager.xml) or the Delete key.
@@ -530,6 +531,9 @@ namespace ReaderBody
                 if (!CanDelete(p)) { Log.W("delete refused at the end: " + p); return; }
                 int idx = list.SelectedIndex;
                 File.Delete(p);
+                // Its contents file goes with it, and only with it: the name is always the book's own name plus ".toc".
+                try { string tf = TocFile.PathFor(p); if (File.Exists(tf)) File.Delete(tf); if (File.Exists(tf + ".tmp")) File.Delete(tf + ".tmp"); }
+                catch (Exception ex) { Log.E("delete toc", ex); }
                 try
                 {
                     Dictionary<string, long[]> pos = Store.Load();
@@ -581,10 +585,12 @@ namespace ReaderBody
     }
 
     // ----- contents -----
+    // TOC-LOGIC-BEGIN (pure logic, no device classes: extracted and run on the Mac by the offline check)
     internal class ContentItem
     {
-        public int Pos; public string Title;
-        public ContentItem(int pos, string title) { Pos = pos; Title = title; }
+        public int Pos; public string Title; public int Level;
+        public ContentItem(int pos, string title) { Pos = pos; Title = title; Level = 1; }
+        public ContentItem(int pos, int level, string title) { Pos = pos; Title = title; Level = level; }
         public override string ToString() { return Title; }
     }
 
@@ -633,51 +639,92 @@ namespace ReaderBody
             return false;
         }
 
-        static bool IsAllCaps(string ln)
+        public const int MaxTitle = 60;
+
+        static string CleanTitle(string ln)
         {
-            if (ln.Length < 3 || ln.Length > 60) return false;
-            int letters = 0;
-            foreach (char c in ln)
-            {
-                if (char.IsLetter(c)) { letters++; if (char.IsLower(c)) return false; }
-            }
-            return letters >= 2;
+            string t = ln.Replace('\t', ' ').Replace('\r', ' ').Replace('\f', ' ').Trim();
+            if (t.Length > MaxTitle) t = t.Substring(0, MaxTitle).Trim();
+            return t;
         }
 
-        static bool BlankLineAt(string t, int start)
+        static int WordLevel(string ln)
         {
-            if (start >= t.Length) return true;
-            for (int i = start; i < t.Length && t[i] != '\n'; i++) if (!char.IsWhiteSpace(t[i])) return false;
-            return true;
+            string lower = ln.ToLower();
+            if (StartsWord(lower, "chapter")) return 2;
+            return 1;
         }
 
+        static bool HasLetterOrDigit(string s)
+        {
+            foreach (char c in s) if (char.IsLetterOrDigit(c)) return true;
+            return false;
+        }
+
+        // A heading in plain text, found three ways (docs/MODULES.md, "Contents files"):
+        //  1. a line that starts with 1 to 6 "#" and a space (level = the number of #);
+        //  2. a line such as "Chapter 1", "CHAPTER ONE", "Part Two", "Prologue", "Epilogue", "Contents" with a blank line before it;
+        //  3. any short line (under 80 characters, no full stop at the end, not starting with a lower-case letter) with a blank line
+        //     before and after. Rule 3 is dropped when it would pick out more than one line in 15, which means the book has a blank
+        //     line between all its paragraphs and these lines are only short paragraphs.
+        // pos is where the line starts, counted in characters of the text exactly as TextLoader.Read returns it.
         public static List<ContentItem> Scan(string t)
         {
-            List<ContentItem> r = new List<ContentItem>();
-            int pos = 0, n = t.Length;
-            bool prevBlank = true;
+            int n = t.Length;
+            List<int> ls = new List<int>(), le = new List<int>();
+            List<bool> blank = new List<bool>();
+            int pos = 0, nonBlank = 0;
             while (pos < n)
             {
                 int e = t.IndexOf('\n', pos);
                 if (e < 0) e = n;
-                if (e - pos <= 120)
-                {
-                    string ln = t.Substring(pos, e - pos).Trim();
-                    if (ln.Length > 0)
-                    {
-                        bool head = IsHeadingWord(ln) || (prevBlank && IsAllCaps(ln) && BlankLineAt(t, e + 1));
-                        if (head)
-                        {
-                            string title = ln.Length > 40 ? ln.Substring(0, 40) : ln;
-                            if (r.Count == 0 || string.Compare(r[r.Count - 1].Title, title, true) != 0) r.Add(new ContentItem(pos, title));
-                        }
-                    }
-                    prevBlank = ln.Length == 0;
-                }
-                else prevBlank = false;
+                bool bl = true;
+                for (int i = pos; i < e; i++) if (!char.IsWhiteSpace(t[i])) { bl = false; break; }
+                ls.Add(pos); le.Add(e); blank.Add(bl);
+                if (!bl) nonBlank++;
                 pos = e + 1;
             }
-            return r;
+            List<ContentItem> all = new List<ContentItem>();
+            List<bool> generic = new List<bool>();
+            int genCount = 0;
+            for (int i = 0; i < ls.Count; i++)
+            {
+                if (blank[i] || le[i] - ls[i] > 120) continue;
+                string ln = t.Substring(ls[i], le[i] - ls[i]).Trim();
+                bool prevBlank = i == 0 || blank[i - 1];
+                bool nextBlank = i == ls.Count - 1 || blank[i + 1];
+                ContentItem item = null; bool gen = false;
+                if (ln[0] == '#')
+                {
+                    int h = 0;
+                    while (h < ln.Length && ln[h] == '#') h++;
+                    if (h <= 6 && (h == ln.Length || ln[h] == ' ' || ln[h] == '\t'))
+                    {
+                        string title = CleanTitle(ln.Substring(h).Trim());
+                        if (title.Length > 0) item = new ContentItem(ls[i], h, title);
+                    }
+                }
+                if (item == null && prevBlank && IsHeadingWord(ln)) item = new ContentItem(ls[i], WordLevel(ln), CleanTitle(ln));
+                if (item == null && prevBlank && nextBlank && ln.Length < 80 && HasLetterOrDigit(ln))
+                {
+                    char last = ln[ln.Length - 1];
+                    if (last != '.' && last != ',' && last != ';' && !char.IsLower(ln[0]) && ln[0] != '[' && ln[0] != '*')
+                    {
+                        item = new ContentItem(ls[i], 2, CleanTitle(ln)); gen = true;
+                    }
+                }
+                if (item == null) continue;
+                if (all.Count > 0 && string.Compare(all[all.Count - 1].Title, item.Title, true) == 0) continue;
+                all.Add(item); generic.Add(gen);
+                if (gen) genCount++;
+            }
+            if (genCount * 15 > nonBlank)
+            {
+                List<ContentItem> keep = new List<ContentItem>();
+                for (int i = 0; i < all.Count; i++) if (!generic[i]) keep.Add(all[i]);
+                return keep;
+            }
+            return all;
         }
 
         public static List<ContentItem> Tenths(int len)
@@ -695,6 +742,84 @@ namespace ReaderBody
             foreach (int b in breaks)
                 if (b > 0 && b < len && b > r[r.Count - 1].Pos) r.Add(new ContentItem(b, "Page " + (r.Count + 1).ToString()));
             return r;
+        }
+    }
+
+    // The contents file: "<book file name>.toc" next to the book (docs/MODULES.md, "Contents files").
+    internal static class TocFile
+    {
+        public const string Magic = "VARIOTOC 1";
+        public static string PathFor(string book) { return book + ".toc"; }
+
+        // The headings in the file, or null when there is no usable file (missing, unreadable, or written for another
+        // version of the book: the size or the date does not match).
+        public static List<ContentItem> Load(string book, long size, long ticks, int textLen)
+        {
+            try
+            {
+                string f = PathFor(book);
+                if (!File.Exists(f)) return null;
+                List<ContentItem> r = new List<ContentItem>();
+                using (StreamReader rd = new StreamReader(f, Encoding.UTF8))
+                {
+                    string line = rd.ReadLine();
+                    if (line == null) return null;
+                    line = line.Replace("\uFEFF", "").Trim('\r', '\n');
+                    string[] h = line.Split('\t');
+                    if (h.Length < 3 || h[0].Trim() != Magic) return null;
+                    if (long.Parse(h[1].Trim()) != size) return null;
+                    string d = h[2].Trim();
+                    if (d != "-" && long.Parse(d) != ticks) return null;
+                    int last = -1;
+                    while ((line = rd.ReadLine()) != null)
+                    {
+                        line = line.Trim('\r', '\n');
+                        if (line.Length == 0) continue;
+                        string[] p = line.Split('\t');
+                        if (p.Length < 3) return null;
+                        int off = int.Parse(p[0].Trim()), lev = int.Parse(p[1].Trim());
+                        if (off < 0 || off >= textLen || off <= last || p[2].Trim().Length == 0) return null;
+                        last = off;
+                        r.Add(new ContentItem(off, lev, p[2].Trim()));
+                    }
+                }
+                return r;
+            }
+            catch (Exception) { return null; }
+        }
+
+        // Written to a temporary file first and then put in place, as positions.txt is, so a power cut cannot leave half a file.
+        public static void Save(string book, long size, long ticks, List<ContentItem> items)
+        {
+            string f = PathFor(book), tmp = f + ".tmp";
+            using (StreamWriter w = new StreamWriter(tmp, false, new UTF8Encoding(false)))
+            {
+                w.Write(Magic + "\t" + size.ToString() + "\t" + ticks.ToString() + "\n");
+                foreach (ContentItem c in items)
+                    w.Write(c.Pos.ToString() + "\t" + c.Level.ToString() + "\t" + c.Title.Replace('\t', ' ').Replace('\n', ' ').Replace('\r', ' ') + "\n");
+            }
+            if (File.Exists(f)) File.Delete(f);
+            File.Move(tmp, f);
+        }
+    }
+    // TOC-LOGIC-END
+
+    // Moves a list one item up or down on the vertical keys. The framework's ListBox steps only on the left and right keys
+    // (Commands.List_Prev, List_Next); BAUM's own vertical lists (file manager) answer the up and down keys (Tree_Prev, Tree_Next).
+    // Setting SelectedIndex makes the framework speak and show the new item by itself.
+    internal static class ListKeys
+    {
+        public static bool Vertical(nt.Controls.ListBox list, Keyboard.clsDeviceKeys ie)
+        {
+            int d;
+            if (ie.IsCommand(Keyboard.Commands.Tree_Next)) d = 1;
+            else if (ie.IsCommand(Keyboard.Commands.Tree_Prev)) d = -1;
+            else return false;
+            int n = list.Items.Count, i = list.SelectedIndex + d;
+            if (n == 0) return true;
+            if (i < 0 || i >= n) { try { Audio.beep(Audio.enBeep.err, false); } catch (Exception) { } return true; }
+            list.SelectedIndex = i;
+            return true;
         }
     }
 
@@ -749,6 +874,7 @@ namespace ReaderBody
                     int i = list.SelectedIndex;
                     if (i >= 0 && i < items.Count) { this.Hide(); owner.ContentsDone(items[i].Pos); }
                 }
+                else if (ListKeys.Vertical(list, ie)) consumed = true;
             }
             catch (Exception ex) { Log.E("ContentsKey", ex); }
         }
@@ -913,7 +1039,7 @@ namespace ReaderBody
         }
 
         // A moment after the focus (or a menu) has done its own resetting: put the place back and make the braille follow again.
-        private void ArmLate() { try { late.Enabled = false; late.Enabled = true; } catch (Exception) { } }
+        private void ArmLate() { StartGrace(); try { late.Enabled = false; late.Enabled = true; } catch (Exception) { } }
 
         private void OnLate(object sender, EventArgs e)
         {
@@ -973,6 +1099,54 @@ namespace ReaderBody
             return path != null && box.SelectionStart == 0 && lastAbs - wStart > 600;
         }
 
+        // The put-back of the kept place is allowed only in this short time after a focus event, a window load, a jump or a
+        // menu closing (every ArmLate), which is when NoteTaker's text box resets the caret (BO.ResetCursor sets
+        // SelectionStart = 0). While the reader is simply reading, a caret that reads 0 is never put back (Reader 1.8): in the
+        // 1.7 log the caret read 0 in the middle of a pan to the next line, and the put-back sent the braille back a line, again and again.
+        private int graceUntil;
+        private bool InGrace() { return unchecked(Environment.TickCount - graceUntil) < 0; }
+        private void StartGrace() { graceUntil = unchecked(Environment.TickCount + 1300); }
+
+        // The braille output object's own place (line and column), as an offset in the whole text; -1 when it cannot be read.
+        // This is what the display shows, and it is not touched by the caret resets.
+        private int BoAbs()
+        {
+            try
+            {
+                object fr = GetMember(box, "formReaderTextBox");
+                object bo = fr == null ? null : GetMember(fr, "BO");
+                if (bo == null) return -1;
+                object line = GetMember(bo, "brl_cursor_line"), cur = GetMember(bo, "brl_cursor");
+                if (!(line is int) || !(cur is int)) return -1;
+                int ln = (int)line, col = (int)cur;
+                string w = box.Text;
+                int p = 0;
+                for (int k = 0; k < ln; k++)
+                {
+                    int e = w.IndexOf('\n', p);
+                    if (e < 0) return -1;
+                    p = e + 1;
+                }
+                int lineEnd = w.IndexOf('\r', p);
+                if (lineEnd < 0) lineEnd = w.Length;
+                if (col < 0 || p + col > lineEnd) return -1;
+                int sel = p + col, cr = 0;
+                for (int i = 0; i < sel; i++) if (w[i] == '\r') cr++;
+                return Math.Max(0, Math.Min(text.Length - 1, wStart + sel - cr));
+            }
+            catch (Exception) { return -1; }
+        }
+
+        // The place the reader is at now. A caret at the window start is read from the braille object instead (the reader's own
+        // pan), except in the moments after a focus event, when it is the text box's reset and the kept place stands.
+        private int CurrentAbs()
+        {
+            if (!Fallen()) return RawAbs();
+            if (InGrace()) return lastAbs;
+            int b = BoAbs();
+            return b >= 0 ? b : lastAbs;
+        }
+
         private void Ev(string name, bool back, bool leaving)
         {
             if (path == null) return;
@@ -980,7 +1154,7 @@ namespace ReaderBody
             {
                 Log.W("ev " + name + " " + Snap());
                 if (leaving) NoteLeave(name);
-                if (back) Reassert(name);
+                if (back) { StartGrace(); Reassert(name); }
             }
             catch (Exception ex) { Log.E("Ev " + name, ex); }
         }
@@ -989,8 +1163,7 @@ namespace ReaderBody
         private void NoteLeave(string why)
         {
             if (path == null) return;
-            if (Fallen()) { Log.W("leave (" + why + "): cursor at window start, keeping " + lastAbs.ToString()); }
-            else lastAbs = RawAbs();
+            lastAbs = CurrentAbs();
             if (lastAbs != savedAbs) SavePos(lastAbs, "leave: " + why);
         }
 
@@ -1014,12 +1187,10 @@ namespace ReaderBody
                 bool vis = this.Visible;
                 if (vis)
                 {
-                    if (Fallen())
-                    {
-                        Log.W("tick: cursor fell to the window start (" + RawAbs().ToString() + "), put back to " + lastAbs.ToString());
-                        SetCursor(lastAbs);
-                    }
-                    else lastAbs = RawAbs();
+                    // Never a put-back from here (Reader 1.8): what is read is the reader's place.
+                    int cur = CurrentAbs();
+                    if (Fallen() && cur != lastAbs) Log.W("tick: caret at the window start, taking the braille place " + cur.ToString());
+                    lastAbs = cur;
                     if (lastAbs != savedAbs) SavePos(lastAbs, "timer");
                 }
                 string st = Snap();
@@ -1116,8 +1287,7 @@ namespace ReaderBody
         // unless it has just fallen to the window start, in which case the kept place.
         private int Abs()
         {
-            if (Fallen()) return lastAbs;
-            int a = RawAbs();
+            int a = CurrentAbs();
             lastAbs = a;
             return a;
         }
@@ -1137,6 +1307,7 @@ namespace ReaderBody
             if (path == null) return;
             try
             {
+                StartGrace();
                 int now = RawAbs();
                 Log.W("ev box GotFocus " + Snap());
                 if (now != lastAbs) Log.W("focus moved the cursor from " + lastAbs.ToString() + " to " + now.ToString() + "; put back");
@@ -1253,7 +1424,16 @@ namespace ReaderBody
         {
             if (scanned) return;
             scanned = true;
-            try { heads = Headings.Scan(text); }
+            try
+            {
+                long size = 0, ticks = 0;
+                try { FileInfo fi = new FileInfo(path); size = fi.Length; ticks = fi.LastWriteTime.Ticks; } catch (Exception ex) { Log.E("stat", ex); }
+                List<ContentItem> fromFile = TocFile.Load(path, size, ticks, text.Length);
+                if (fromFile != null) { heads = fromFile; Log.W("headings from the contents file: " + heads.Count.ToString()); return; }
+                heads = Headings.Scan(text);
+                try { TocFile.Save(path, size, ticks, heads); Log.W("contents file saved: " + heads.Count.ToString()); }
+                catch (Exception ex) { Log.E("toc save", ex); }
+            }
             catch (Exception ex) { Log.E("Scan", ex); heads = new List<ContentItem>(); }
             Log.W("headings found: " + heads.Count.ToString());
         }

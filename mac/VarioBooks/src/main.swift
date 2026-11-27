@@ -16,7 +16,10 @@ if argv.count > 1, argv[1].hasPrefix("--") {
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("vb-test-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: work) }
         try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        do { out(try Converter.bookText(from: URL(fileURLWithPath: argv[2]), work: work, password: argv.count > 3 ? argv[3] : nil)) }
+        do {
+            let c = try Converter.bookText(from: URL(fileURLWithPath: argv[2]), work: work, password: argv.count > 3 ? argv[3] : nil)
+            if argv.count > 3 && argv[3] == "--toc" { out(TocFile.contents(c)) } else { out(c.text) }
+        }
         catch { out("ERROR \(error)") }
     case "--name": out(Naming.fileName(title: argv[2], authors: Array(argv.dropFirst(3))))
     case "--deliver":
@@ -224,20 +227,20 @@ final class Controller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         Task { @MainActor in
             let work = FileManager.default.temporaryDirectory.appendingPathComponent("vb-work-" + UUID().uuidString)
             try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-            let result: Result<String, Error> = await Task.detached { Result { try Converter.bookText(from: file, work: work, password: password) } }.value
+            let result: Result<Converted, Error> = await Task.detached { Result { try Converter.bookText(from: file, work: work, password: password) } }.value
             try? FileManager.default.removeItem(at: work)
             switch result {
-            case .success(let t): Log.write("convert: ok, \(t.count) characters of text")
+            case .success(let t): Log.write("convert: ok, \(t.text.count) characters of text, \(t.toc.count) headings")
             case .failure(let e): Log.write("convert: failed: \(e)")
             }
             switch result {
             case .failure(ConvertError.needsPassword): awaiting = (b, file); js("vb.askPassword('Bookshare locked this book\\'s file with a password. Type it, then press Enter.')")
             case .failure(ConvertError.wrongPassword): awaiting = (b, file); js("vb.askPassword('That password did not open the file. Type it again, then press Enter.')")
             case .failure(let e): try? FileManager.default.removeItem(at: file); say(plain(e))
-            case .success(let text):
+            case .success(let book):
                 try? FileManager.default.removeItem(at: file)
                 do {
-                    let dest = try delivery.drop(text: text, name: Naming.fileName(title: b.title, authors: b.authors))
+                    let dest = try delivery.drop(text: book.text, toc: book.toc.isEmpty ? nil : TocFile.contents(book), name: Naming.fileName(title: b.title, authors: b.authors))
                     Log.write("deliver: saved \(dest.lastPathComponent), state \(delivery.status(of: dest))")
                     await announce(b, dest)
                 } catch { Log.write("deliver failed: \(error)"); say("Could not save \(b.title) to the VarioUltra folder.") }
